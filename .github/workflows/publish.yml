@@ -1,0 +1,107 @@
+# Build, sign and publish the index. Runs on main only, in the protected "publish"
+# environment (add a required reviewer), which holds the signing key. Also runs
+# nightly, so the index's `expires` keeps moving forward.
+name: publish
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write     # mirror packages to this repo's releases
+  pages: write
+  id-token: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  LUNAR_REF: main
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: publish
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: MemezForBeanz/Lunar-Extension-Host
+          ref: ${{ env.LUNAR_REF }}
+          path: .lunar
+
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y luajit lua-cjson lua-filesystem jq
+
+      - name: Mirror packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p packages
+          for f in extensions/*.json; do
+            id=$(jq -r .id "$f"); repo=$(jq -r .repository "$f")
+            jq -c '.versions[]' "$f" | while read -r v; do
+              ver=$(jq -r .version <<<"$v"); tag=$(jq -r .tag <<<"$v")
+              asset=$(jq -r .asset <<<"$v"); sum=$(jq -r .sha256 <<<"$v")
+              mirror="$id-$ver"
+              if ! gh release download "$mirror" -p "$asset" -D packages 2>/dev/null; then
+                curl -fsSL --max-filesize 52428800 -o "packages/$asset" "$repo/releases/download/$tag/$asset"
+                echo "$sum  packages/$asset" | sha256sum -c -
+                gh release create "$mirror" "packages/$asset" --title "$id $ver" --notes "Mirror of $repo $tag"
+              fi
+              echo "$sum  packages/$asset" | sha256sum -c -
+            done
+          done
+
+      - name: Build the index
+        env:
+          LUA_PATH: ${{ github.workspace }}/.lunar/src/lua/?.lua;;
+          LUA_CPATH: /usr/lib/x86_64-linux-gnu/lua/5.1/?.so;;
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p site/v1
+          # Seconds since the epoch only ever go up, so clients accept each new index.
+          luajit tools/ext.lua build-index --registry . --packages packages --sequence "$(date +%s)" \
+            --base "https://github.com/${{ github.repository }}/releases/download/" --days 14 \
+            --out site/v1/index.json
+
+      - name: Sign
+        env:
+          SIGNING_KEY: ${{ secrets.LUNAR_REGISTRY_SIGNING_KEY }}   # the Ed25519 private key, PEM
+          PUBLIC_KEY: ${{ vars.LUNAR_REGISTRY_PUBLIC_KEY }}        # its public key, base64
+          LUA_PATH: ${{ github.workspace }}/.lunar/src/lua/?.lua;;
+          LUA_CPATH: /usr/lib/x86_64-linux-gnu/lua/5.1/?.so;;
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          umask 077
+          key="$RUNNER_TEMP/key.pem"
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          openssl pkeyutl -sign -inkey "$key" -rawin -in site/v1/index.json -out site/v1/index.json.sig
+          rm -f "$key"
+          # Check it the way Lunar will before anything is published.
+          luajit tools/ext.lua verify-index site/v1/index.json site/v1/index.json.sig --key "$PUBLIC_KEY"
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  # Deploying is its own job: Pages deploys to the github-pages environment, and the
+  # signing key stays in "publish", away from it.
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

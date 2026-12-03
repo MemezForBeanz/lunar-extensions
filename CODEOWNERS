@@ -1,0 +1,7 @@
+# Maintainers own everything; add one line per extension so its publisher can merge
+# updates that keep the same permissions, e.g.:
+#   /extensions/example-dev.regex.json  @example-dev
+*                 @MemezForBeanz
+/revoked.json     @MemezForBeanz
+/publishers/      @MemezForBeanz
+/.github/         @MemezForBeanz

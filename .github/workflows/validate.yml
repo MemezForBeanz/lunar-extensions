@@ -1,0 +1,69 @@
+# Check a pull request to the registry. No secrets, read-only token: this job runs
+# whatever the PR contains, so it must never be able to sign or publish.
+name: validate
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # The Lunar release whose validator this registry uses. Bump it deliberately.
+  LUNAR_REF: main
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/checkout@v4
+        with:
+          repository: MemezForBeanz/Lunar-Extension-Host
+          ref: ${{ env.LUNAR_REF }}
+          path: .lunar
+
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y luajit lua-cjson lua-filesystem jq unzip
+
+      - name: Changed entries come from their publisher
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for f in $(git diff --name-only "$BASE" HEAD -- 'extensions/*.json'); do
+            [ -f "$f" ] || continue
+            id=$(jq -r .id "$f"); pub=$(jq -r .publisher "$f")
+            [ "extensions/$id.json" = "$f" ] || { echo "::error file=$f::file name must be the id"; exit 1; }
+            [ -f "publishers/$pub.json" ] || { echo "::error file=$f::unknown publisher $pub (a maintainer adds publishers)"; exit 1; }
+            if ! jq -e --arg a "$AUTHOR" '.github | index($a)' "publishers/$pub.json" >/dev/null; then
+              echo "::warning file=$f::$AUTHOR isn't listed for publisher $pub; a maintainer must review"
+            fi
+          done
+
+      - name: Download, check and index every package
+        env:
+          LUA_PATH: ${{ github.workspace }}/.lunar/src/lua/?.lua;;
+          LUA_CPATH: /usr/lib/x86_64-linux-gnu/lua/5.1/?.so;;
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p packages unpacked
+          for f in extensions/*.json; do
+            id=$(jq -r .id "$f"); repo=$(jq -r .repository "$f")
+            jq -c '.versions[]' "$f" | while read -r v; do
+              tag=$(jq -r .tag <<<"$v"); asset=$(jq -r .asset <<<"$v"); sum=$(jq -r .sha256 <<<"$v")
+              curl -fsSL --max-filesize 52428800 -o "packages/$asset" "$repo/releases/download/$tag/$asset"
+              echo "$sum  packages/$asset" | sha256sum -c -
+              rm -rf "unpacked/$id" && unzip -q "packages/$asset" -d unpacked
+              # Fails when the code uses something its manifest doesn't declare.
+              luajit tools/ext.lua check "unpacked/$id"
+            done
+          done
+          luajit tools/ext.lua build-index --registry . --packages packages --sequence 1 --out /tmp/index.json
+          echo "index OK: $(jq '.extensions | length' /tmp/index.json) extension(s)"
